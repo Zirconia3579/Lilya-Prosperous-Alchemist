@@ -21,6 +21,7 @@ namespace alchemist::menu {
 	};
 	void RequestAutoAction(AutoAction action);
 	AutoStatus GetAutoStatus();
+	void PumpAutoConfirmation();
 
 	void Register();
 	void RequestRecalculation(bool a_force = false);
