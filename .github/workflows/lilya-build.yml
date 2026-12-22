@@ -29,12 +29,12 @@ jobs:
           $vcpkg = "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe"
           $install = "$root/packages"
 
-          & $vcpkg install "--x-manifest-root=$root/commonlib" "--x-install-root=$install" --triplet x64-windows-static
-          & $vcpkg install zstd:x64-windows-static nlohmann-json:x64-windows-static --classic "--x-install-root=$install"
+          & $vcpkg install "--x-manifest-root=$root/commonlib" "--x-install-root=$install" --triplet x64-windows-static --x-feature=ini
+          & $vcpkg install zstd:x64-windows-static nlohmann-json:x64-windows-static simpleini:x64-windows-static --classic "--x-install-root=$install"
 
           $prefix = "$install/x64-windows-static"
 
-          cmake -S "$root/commonlib" -B "$root/commonlib-build" -G "Visual Studio 17 2022" -A x64 "-DCMAKE_INSTALL_PREFIX=$root/commonlib-install" "-DCMAKE_PREFIX_PATH=$prefix" -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_TESTS=OFF -DREX_OPTION_INI=ON -DENABLE_SKYRIM_SE=ON -DENABLE_SKYRIM_AE=ON -DENABLE_SKYRIM_VR=ON
+          cmake -S "$root/commonlib" -B "$root/commonlib-build" -G "Visual Studio 17 2022" -A x64 "-DCMAKE_INSTALL_PREFIX=$root/commonlib-install" "-DCMAKE_PREFIX_PATH=$prefix" -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_TESTS=OFF -DCOMMONLIB_INI=ON -DENABLE_SKYRIM_SE=ON -DENABLE_SKYRIM_AE=ON -DENABLE_SKYRIM_VR=ON
           cmake --build "$root/commonlib-build" --config Release --parallel 2 --target CommonLibSSE
           cmake --install "$root/commonlib-build" --config Release
 
