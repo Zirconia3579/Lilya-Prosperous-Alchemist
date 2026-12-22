@@ -155,7 +155,7 @@ namespace alchemist::menu {
 		{
 			const auto previous = autoMode.exchange(AutoMode::Off);
 			if (previous != AutoMode::Off && reason) {
-				RE::DebugNotification(reason);
+// Notification disabled for compatibility.
 			}
 		}
 
@@ -377,7 +377,7 @@ namespace alchemist::menu {
 			if (autoMode.compare_exchange_strong(expected, requested)) {
 				autoCrafted.store(0);
 				lastAutoRecipeGeneration.store(engine::GetRecipeCacheGeneration());
-				RE::DebugNotification("Lilya: evaluating best recipe");
+	// Notification disabled for compatibility.
 				QueueRecalculation(true);
 			}
 			return true;
