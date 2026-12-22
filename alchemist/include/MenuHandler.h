@@ -11,6 +11,17 @@ namespace alchemist::menu {
 		float height = 0.0f;
 	};
 
+	// UI and keyboard share the same explicit, cancellable requests.
+	enum class AutoAction { Select, Single, Batch, Stop };
+	struct AutoStatus {
+		bool active;
+		int crafted;
+		const char* message;
+		unsigned int lastKey;
+	};
+	void RequestAutoAction(AutoAction action);
+	AutoStatus GetAutoStatus();
+
 	void Register();
 	void RequestRecalculation(bool a_force = false);
 	void RefreshAlchemyMenu(bool a_force = false);
