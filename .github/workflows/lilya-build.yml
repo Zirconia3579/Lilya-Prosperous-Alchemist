@@ -1,0 +1,52 @@
+
+name: Lilya Alchemist Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build alchemist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $root = Join-Path $env:RUNNER_TEMP 'lilya'
+          New-Item -ItemType Directory -Force $root
+
+          git clone --recurse-submodules https://github.com/alandtse/CommonLibSSE-NG.git "$root/commonlib"
+          git clone --branch v1.91.9b --depth 1 https://github.com/ocornut/imgui.git "$root/imgui"
+
+          $vcpkg = "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe"
+          $install = "$root/packages"
+
+          & $vcpkg install "--x-manifest-root=$root/commonlib" "--x-install-root=$install" --triplet x64-windows-static
+          & $vcpkg install zstd:x64-windows-static --classic "--x-install-root=$install"
+
+          $prefix = "$install/x64-windows-static"
+
+          cmake -S "$root/commonlib" -B "$root/commonlib-build" -G "Visual Studio 17 2022" -A x64 "-DCMAKE_INSTALL_PREFIX=$root/commonlib-install" "-DCMAKE_PREFIX_PATH=$prefix" -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DBUILD_TESTS=OFF -DREX_OPTION_INI=ON -DENABLE_SKYRIM_SE=ON -DENABLE_SKYRIM_AE=ON -DENABLE_SKYRIM_VR=ON
+          cmake --build "$root/commonlib-build" --config Release --parallel 2 --target CommonLibSSE
+          cmake --install "$root/commonlib-build" --config Release
+
+          cmake -S cmake/imgui-reusable -B "$root/imgui-build" -G "Visual Studio 17 2022" -A x64 "-DIMGUI_SOURCE_DIR=$root/imgui" "-DCMAKE_INSTALL_PREFIX=$root/imgui-install" -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build "$root/imgui-build" --config Release --parallel 2 --target install
+
+          cmake -S alchemist -B "$root/alchemist-build" -G "Visual Studio 17 2022" -A x64 "-DCOMMONLIBSSE_DIR=$root/commonlib" "-DCOMMONLIBSSE_INSTALL_DIR=$root/commonlib-install" "-DVCPKG_STATIC_DIR=$prefix" "-DIMGUI_INSTALL_DIR=$root/imgui-install" "-DALCHEMIST_DEPLOY_DIR=$root/output/SKSE/Plugins"
+          cmake --build "$root/alchemist-build" --config Release --parallel 2
+
+      - name: Upload DLL
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lilya-Alchemist-Build
+          path: ${{ runner.temp }}/lilya/output/SKSE/Plugins/alchemist.dll
+          if-no-files-found: error
