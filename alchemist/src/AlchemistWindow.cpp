@@ -3548,6 +3548,7 @@ namespace alchemist::ui {
 			return;
 		}
 
+		menu::PumpAutoConfirmation(); // only schedules work while a requested craft is in flight
 		ApplyTheme();
 		const auto displaySize = ImGui::GetIO().DisplaySize;
 		if (!windowStateInitialized) {

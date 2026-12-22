@@ -24,6 +24,10 @@
 #include <set>
 #include <limits>
 #include <fstream>
+#include <chrono>
+#include <optional>
+#include <sstream>
+#include <utility>
 #include "RE/F/FxDelegate.h"
 #include "RE/G/GFxValue.h"
 #include "RE/M/Misc.h"
@@ -154,11 +158,26 @@ namespace alchemist::menu {
 		std::atomic_uint64_t autoRequestSerial{ 0 };
 		std::atomic<const char*> autoMessage{ "Ready" };
 		std::atomic_uint autoLastKey{ 0 };
+		std::atomic_bool autoConfirming{ false };
+		std::atomic_bool autoVerificationQueued{ false };
+		std::atomic_int64_t autoNextVerificationMs{ 0 };
+		std::atomic_int64_t autoEarliestNewRequestMs{ 0 };
+		std::atomic_uint64_t autoRound{ 0 };
+		// Give Skyrim time to publish the inventory transaction. No sleeping or
+		// recursive task queues: one deferred check at most every 100 ms.
+		constexpr std::int64_t kFirstVerificationDelayMs = 150;
+		constexpr std::int64_t kVerificationIntervalMs = 100;
+		constexpr std::int64_t kVerificationTimeoutMs = 3000;
+
+		std::int64_t AutoNowMs()
+		{
+			return std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now().time_since_epoch()).count();
+		}
 
 		// Static string literals only; safe to display from the render thread.
-		void SetAutoStatus(const char* message) noexcept
+		void WriteAutoLog(const char* message) noexcept
 		{
-			autoMessage.store(message);
 			try {
 				static std::mutex logMutex;
 				std::scoped_lock lock(logMutex);
@@ -172,6 +191,11 @@ namespace alchemist::menu {
 				// Diagnostics must never prevent normal alchemy.
 			}
 		}
+		void SetAutoStatus(const char* message) noexcept
+		{
+			autoMessage.store(message);
+			WriteAutoLog(message);
+		}
 		constexpr int kAutoBatchLimit = 30; // conservative first in-game test
 		using NativeAlchemy = RE::CraftingSubMenus::CraftingSubMenus::AlchemyMenu;
 
@@ -179,6 +203,11 @@ namespace alchemist::menu {
 		{
 			const auto previous = autoMode.exchange(AutoMode::Off);
 			const bool pending = autoPending.exchange(false);
+			if (autoConfirming.exchange(false)) {
+				// A submitted native callback cannot be undone. Prevent a second
+				// start while it may still be applying inventory changes.
+				autoEarliestNewRequestMs.store(AutoNowMs() + kVerificationTimeoutMs);
+			}
 			autoRequestSerial.fetch_add(1);
 			if (reason) {
 				SetAutoStatus(reason);
@@ -286,10 +315,83 @@ namespace alchemist::menu {
 			return found == inventory.counts.end() ? 0 : found->second;
 		}
 
+		struct PendingAutoCraft {
+			AutoInventory before;
+			std::vector<std::uint32_t> desired;
+			AutoMode mode;
+			std::uint64_t serial;
+			std::uint64_t menu;
+			std::int64_t deadline;
+		};
+		std::optional<PendingAutoCraft> pendingAutoCraft; // SKSE task thread only
+
+		void LogAutoInventoryDelta(const PendingAutoCraft& craft, const AutoInventory& after)
+		{
+			try {
+				std::ostringstream line;
+				line << "Verification inventory: valid=" << after.valid
+					<< " potionDelta=" << (after.potions - craft.before.potions);
+				for (auto id : craft.desired) {
+					line << " ingredient=" << id
+						<< " spent=" << (GetCount(craft.before, id) - GetCount(after, id));
+				}
+				WriteAutoLog(line.str().c_str());
+			} catch (...) {
+				// Optional diagnostics.
+			}
+		}
+
+		void VerifyPendingAutoCraft(std::uint64_t serial)
+		{
+			if (!autoConfirming.load() || serial != autoRequestSerial.load() ||
+				!pendingAutoCraft || pendingAutoCraft->serial != serial) {
+				return;
+			}
+			const auto& craft = *pendingAutoCraft;
+			if (craft.menu != menuGeneration.load() || !nativeAlchemyOpen.load() ||
+				!ui::IsVisible() || craft.mode != autoMode.load()) {
+				pendingAutoCraft.reset();
+				StopAuto("Craft verification cancelled: menu changed");
+				return;
+			}
+			const auto after = CaptureAutoInventory();
+			const bool confirmed = after.valid && after.potions > craft.before.potions &&
+				std::all_of(craft.desired.begin(), craft.desired.end(), [&](auto id) {
+					return GetCount(craft.before, id) - GetCount(after, id) == 1;
+				});
+			if (!confirmed) {
+				if (AutoNowMs() >= craft.deadline) {
+					LogAutoInventoryDelta(craft, after);
+					pendingAutoCraft.reset();
+					StopAuto("Craft verification timed out; no retry");
+				}
+				return;
+			}
+			const auto mode = craft.mode;
+			LogAutoInventoryDelta(craft, after);
+			pendingAutoCraft.reset();
+			if (serial != autoRequestSerial.load() || autoMode.load() != mode ||
+				!autoConfirming.exchange(false)) {
+				return;
+			}
+			const auto count = autoCrafted.fetch_add(1) + 1;
+			if (mode == AutoMode::Single || count >= kAutoBatchLimit) {
+				StopAuto(mode == AutoMode::Single ? "Lilya: one potion crafted" : "Lilya: 30 potion test limit reached");
+				return;
+			}
+			// Reject older recalculation callbacks and require a fresh post-craft list.
+			autoRound.fetch_add(1);
+			lastAutoRecipeGeneration.store(engine::GetRecipeCacheGeneration());
+			if (serial == autoRequestSerial.load() && autoMode.load() == mode) {
+				SetAutoStatus("Potion confirmed; recalculating next recipe");
+				QueueRecalculation(true);
+			}
+		}
+
 		void AutoCraftStep()
 		{
 			const auto mode = autoMode.load();
-			if (mode == AutoMode::Off) {
+			if (mode == AutoMode::Off || autoConfirming.load()) {
 				return;
 			}
 			RE::GPtr<RE::CraftingMenu> menu;
@@ -366,31 +468,21 @@ namespace alchemist::menu {
 				StopAuto("Lilya: craft cancelled");
 				return;
 			}
-			SetAutoStatus("Invoking native craft");
+			const auto serial = autoRequestSerial.load();
+			const auto now = AutoNowMs();
+			pendingAutoCraft.emplace(PendingAutoCraft{ before, desired, mode, serial,
+				menuGeneration.load(), now + kVerificationTimeoutMs });
+			autoNextVerificationMs.store(now + kFirstVerificationDelayMs);
+			autoConfirming.store(true);
+			if (serial != autoRequestSerial.load() || autoMode.load() != mode) {
+				pendingAutoCraft.reset();
+				StopAuto("Craft cancelled before native callback");
+				return;
+			}
+			SetAutoStatus("Invoking native craft; waiting for inventory update");
 			const RE::GFxValue response(0.0);
 			menu->fxDelegate->Callback(menu->uiMovie.get(), "CraftButtonPress", &response, 1);
-			const auto after = CaptureAutoInventory();
-			// A native craft must consume exactly the selected ingredients and add a potion.
-			// If a confirmation dialog or asynchronous behavior prevents verification, stop
-			// rather than issue any second craft. Never directly modify inventory or XP.
-			if (!after.valid || after.potions <= before.potions ||
-				!std::all_of(desired.begin(), desired.end(), [&](auto id) {
-					return GetCount(before, id) - GetCount(after, id) == 1;
-				})) {
-				StopAuto("Lilya: craft not immediately confirmed; stopped");
-				return;
-			}
-			const auto count = autoCrafted.fetch_add(1) + 1;
-			if (mode == AutoMode::Single || count >= kAutoBatchLimit) {
-				StopAuto(mode == AutoMode::Single ? "Lilya: one potion crafted" : "Lilya: 30 potion test limit reached");
-				return;
-			}
-			if (autoMode.load() == mode) {
-				// The original asynchronous recalculation refreshes skill/perk data and
-				// ingredient protection. Its completion task will do the next craft.
-				SetAutoStatus("Potion crafted; recalculating");
-				QueueRecalculation(true);
-			}
+			// No second craft, even on timeout, until the current one is verified.
 		}
 
 		bool HandleAutoKey(const RE::ButtonEvent& event)
@@ -661,12 +753,14 @@ namespace alchemist::menu {
 				if (!ui::IsVisible() || !currentMenu) {
 					return;
 				}
-				engine::RecalculateAsync([generation]() {
+				const auto autoRecalcRound = autoRound.load();
+				const auto autoRecalcSerial = autoRequestSerial.load();
+				engine::RecalculateAsync([generation, force, autoRecalcRound, autoRecalcSerial]() {
 					auto* task = SKSE::GetTaskInterface();
 					if (!task) {
 						return;
 					}
-					task->AddTask([generation]() {
+					task->AddTask([generation, force, autoRecalcRound, autoRecalcSerial]() {
 						const bool active = nativeAlchemyOpen.load(std::memory_order_acquire) && generation == menuGeneration.load(std::memory_order_acquire);
 						if (!active) {
 							return;
@@ -675,11 +769,37 @@ namespace alchemist::menu {
 							confirmations::DrainPendingConfirmations(player);
 						}
 						RefreshAlchemyMenu();
-						AutoCraftStep();
+						if (force && autoRecalcRound == autoRound.load() &&
+							autoRecalcSerial == autoRequestSerial.load()) {
+							AutoCraftStep();
+						}
 					});
 				}, force);
 			});
 		}
+	}
+
+	void PumpAutoConfirmation()
+	{
+		if (!autoConfirming.load() || AutoNowMs() < autoNextVerificationMs.load()) {
+			return;
+		}
+		bool expected = false;
+		if (!autoVerificationQueued.compare_exchange_strong(expected, true)) {
+			return;
+		}
+		autoNextVerificationMs.store(AutoNowMs() + kVerificationIntervalMs);
+		const auto serial = autoRequestSerial.load();
+		auto* task = SKSE::GetTaskInterface();
+		if (!task) {
+			autoVerificationQueued.store(false);
+			StopAuto("SKSE verification task unavailable");
+			return;
+		}
+		task->AddTask([serial]() {
+			VerifyPendingAutoCraft(serial);
+			autoVerificationQueued.store(false);
+		});
 	}
 
 	AutoStatus GetAutoStatus()
@@ -698,7 +818,11 @@ namespace alchemist::menu {
 			SetAutoStatus("Alchemy menu not open");
 			return;
 		}
-		if (autoMode.load() != AutoMode::Off || autoPending.exchange(true)) {
+		if (AutoNowMs() < autoEarliestNewRequestMs.load()) {
+			SetAutoStatus("Previous craft settling; wait three seconds");
+			return;
+		}
+		if (autoMode.load() != AutoMode::Off || autoConfirming.load() || autoPending.exchange(true)) {
 			SetAutoStatus("Already running; stop before another request");
 			return;
 		}
@@ -720,6 +844,8 @@ namespace alchemist::menu {
 			}
 			const auto requested = action == AutoAction::Single ? AutoMode::Single :
 				action == AutoAction::Select ? AutoMode::Select : AutoMode::Batch;
+			pendingAutoCraft.reset();
+			autoRound.fetch_add(1);
 			autoCrafted.store(0);
 			lastAutoRecipeGeneration.store(engine::GetRecipeCacheGeneration());
 			autoMode.store(requested);
