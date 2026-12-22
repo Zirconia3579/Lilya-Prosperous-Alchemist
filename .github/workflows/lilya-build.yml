@@ -30,7 +30,7 @@ jobs:
           $install = "$root/packages"
 
           & $vcpkg install "--x-manifest-root=$root/commonlib" "--x-install-root=$install" --triplet x64-windows-static
-          & $vcpkg install zstd:x64-windows-static --classic "--x-install-root=$install"
+          & $vcpkg install zstd:x64-windows-static nlohmann-json:x64-windows-static --classic "--x-install-root=$install"
 
           $prefix = "$install/x64-windows-static"
 
