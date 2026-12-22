@@ -19,6 +19,12 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <map>
+#include <set>
+#include <limits>
+#include "RE/F/FxDelegate.h"
+#include "RE/G/GFxValue.h"
+#include "RE/M/Misc.h"
 
 namespace alchemist::menu {
 	namespace {
@@ -134,6 +140,249 @@ namespace alchemist::menu {
 			return craftingMenu && IsAlchemySubMenu(craftingMenu->GetCraftingSubMenu());
 		}
 
+		// Lilya auto-alchemy experiment. All native calls are made on SKSE's task thread.
+		// The supplied craftingmenu.swf uses GameDelegate.call("ChooseItem",[index])
+		// and GameDelegate.call("CraftButtonPress",[]). Its GameDelegate prepends
+		// a numeric response ID before forwarding to ExternalInterface.call.
+		enum class AutoMode : int { Off, Select, Single, Batch };
+		std::atomic<AutoMode> autoMode{ AutoMode::Off };
+		std::atomic_uint64_t lastAutoRecipeGeneration{ (std::numeric_limits<std::uint64_t>::max)() };
+		std::atomic_int autoCrafted{ 0 };
+		constexpr int kAutoBatchLimit = 30; // conservative first in-game test
+		using NativeAlchemy = RE::CraftingSubMenus::CraftingSubMenus::AlchemyMenu;
+
+		void StopAuto(const char* reason = nullptr)
+		{
+			const auto previous = autoMode.exchange(AutoMode::Off);
+			if (previous != AutoMode::Off && reason) {
+				RE::DebugNotification(reason);
+			}
+		}
+
+		bool GetNativeAlchemy(RE::GPtr<RE::CraftingMenu>& menu, NativeAlchemy*& alchemy)
+		{
+			auto* nativeUI = RE::UI::GetSingleton();
+			if (!nativeUI || !nativeAlchemyOpen.load() || !ui::IsVisible() ||
+				nativeUI->IsMenuOpen("MessageBoxMenu")) {
+				return false;
+			}
+			auto craftingMenu = nativeUI->GetMenu<RE::CraftingMenu>();
+			if (!craftingMenu || !IsAlchemySubMenu(craftingMenu->GetCraftingSubMenu())) {
+				return false;
+			}
+			menu = craftingMenu;
+			alchemy = static_cast<NativeAlchemy*>(craftingMenu->GetCraftingSubMenu());
+			return menu && menu->fxDelegate && menu->uiMovie;
+		}
+
+		bool ChooseNativeIngredient(std::uint32_t formID)
+		{
+			RE::GPtr<RE::CraftingMenu> menu;
+			NativeAlchemy* alchemy = nullptr;
+			if (!GetNativeAlchemy(menu, alchemy) || autoMode.load() == AutoMode::Off) {
+				return false;
+			}
+			for (std::uint32_t index = 0; index < alchemy->ingredientEntries.size(); ++index) {
+				const auto& entry = alchemy->ingredientEntries[index];
+				if (entry.ingredient && entry.ingredient->object &&
+					entry.ingredient->object->GetFormID() == formID) {
+					// Arg0 is a response ID, arg1 is the native list index.
+					const RE::GFxValue arguments[] = { RE::GFxValue(0.0), RE::GFxValue(static_cast<double>(index)) };
+					menu->fxDelegate->Callback(menu->uiMovie.get(), "ChooseItem", arguments, 2);
+					return true;
+				}
+			}
+			return false;
+		}
+
+		bool SelectNativeRecipe(const std::vector<std::uint32_t>& desired)
+		{
+			// Preserve selection order (some alchemy effects depend on it).
+			auto selected = GetSelectedIngredientFormIDsInSelectionOrder();
+			if (selected == desired) {
+				return true;
+			}
+			if (selected.size() > 3 || desired.size() < 2 || desired.size() > 3) {
+				return false;
+			}
+			while (!selected.empty()) {
+				const auto form = selected.back();
+				selected.pop_back();
+				if (!ChooseNativeIngredient(form) || GetSelectedIngredientFormIDsInSelectionOrder() != selected) {
+					return false;
+				}
+			}
+			for (const auto form : desired) {
+				selected.push_back(form);
+				if (!ChooseNativeIngredient(form) || GetSelectedIngredientFormIDsInSelectionOrder() != selected) {
+					return false;
+				}
+			}
+			return true;
+		}
+
+		struct AutoInventory {
+			std::map<std::uint32_t, std::int64_t> counts;
+			std::int64_t potions = 0;
+			bool valid = false;
+		};
+
+		AutoInventory CaptureAutoInventory()
+		{
+			AutoInventory result;
+			auto* pc = RE::PlayerCharacter::GetSingleton();
+			if (!pc) {
+				return result;
+			}
+			const auto inventory = pc->GetInventory();
+			for (const auto& [form, entry] : inventory) {
+				if (!form || entry.first <= 0) {
+					continue;
+				}
+				if (form->Is(RE::FormType::Ingredient)) {
+					result.counts.emplace(form->GetFormID(), entry.first);
+				} else if (form->Is(RE::FormType::AlchemyItem)) {
+					result.potions += entry.first;
+				}
+			}
+			result.valid = true;
+			return result;
+		}
+
+		std::int64_t GetCount(const AutoInventory& inventory, std::uint32_t form)
+		{
+			const auto found = inventory.counts.find(form);
+			return found == inventory.counts.end() ? 0 : found->second;
+		}
+
+		void AutoCraftStep()
+		{
+			const auto mode = autoMode.load();
+			if (mode == AutoMode::Off) {
+				return;
+			}
+			RE::GPtr<RE::CraftingMenu> menu;
+			NativeAlchemy* alchemy = nullptr;
+			if (!GetNativeAlchemy(menu, alchemy)) {
+				StopAuto("Lilya: alchemy menu not ready");
+				return;
+			}
+			if (engine::GetCalculationProgress().isUpdating) {
+				return;
+			}
+			if (engine::IsRecipeListStale()) {
+				StopAuto("Lilya: recipe list is stale");
+				return;
+			}
+			const auto generation = engine::GetRecipeCacheGeneration();
+			if (lastAutoRecipeGeneration.exchange(generation) == generation) {
+				return;
+			}
+			// Re-evaluate the native inventory and the original mod's protection rules.
+			initAlchemist();
+			const auto before = CaptureAutoInventory();
+			if (!before.valid) {
+				StopAuto("Lilya: inventory unavailable");
+				return;
+			}
+			std::set<std::uint32_t> allowed;
+			for (const auto& ingredient : ingredients) {
+				if (ingredient.nativeIngredient) {
+					const auto id = ingredient.nativeIngredient->GetFormID();
+					if (GetCount(before, id) > 0) {
+						allowed.insert(id);
+					}
+				}
+			}
+			const auto recipes = engine::GetCachedRecipes();
+			const engine::RecipeResult* best = nullptr;
+			for (const auto& recipe : recipes) {
+				const auto& ids = recipe.ingredientFormIDs;
+				if (ids.size() < 2 || ids.size() > 3 || !std::isfinite(recipe.calculatedValue)) {
+					continue;
+				}
+				std::set<std::uint32_t> distinct(ids.begin(), ids.end());
+				if (distinct.size() != ids.size() || !std::all_of(ids.begin(), ids.end(), [&](auto id) {
+					return allowed.contains(id);
+				})) {
+					continue;
+				}
+				if (!best || recipe.calculatedValue > best->calculatedValue) {
+					best = &recipe;
+				}
+			}
+			if (!best) {
+				StopAuto("Lilya: no craftable recipes");
+				return;
+			}
+			const auto desired = best->ingredientFormIDs;
+			if (!SelectNativeRecipe(desired)) {
+				StopAuto("Lilya: selection mismatch; no craft. Use All Ingredients.");
+				return;
+			}
+			if (mode == AutoMode::Select) {
+				StopAuto("Lilya: best recipe selected");
+				return;
+			}
+			// Do not craft if a new menu appeared, the user stopped, or selection changed.
+			if (autoMode.load() != mode || !GetNativeAlchemy(menu, alchemy) ||
+				GetSelectedIngredientFormIDsInSelectionOrder() != desired) {
+				StopAuto("Lilya: craft cancelled");
+				return;
+			}
+			const RE::GFxValue response(0.0);
+			menu->fxDelegate->Callback(menu->uiMovie.get(), "CraftButtonPress", &response, 1);
+			const auto after = CaptureAutoInventory();
+			// A native craft must consume exactly the selected ingredients and add a potion.
+			// If a confirmation dialog or asynchronous behavior prevents verification, stop
+			// rather than issue any second craft. Never directly modify inventory or XP.
+			if (!after.valid || after.potions <= before.potions ||
+				!std::all_of(desired.begin(), desired.end(), [&](auto id) {
+					return GetCount(before, id) - GetCount(after, id) == 1;
+				})) {
+				StopAuto("Lilya: craft not immediately confirmed; stopped");
+				return;
+			}
+			const auto count = autoCrafted.fetch_add(1) + 1;
+			if (mode == AutoMode::Single || count >= kAutoBatchLimit) {
+				StopAuto(mode == AutoMode::Single ? "Lilya: one potion crafted" : "Lilya: 30 potion test limit reached");
+				return;
+			}
+			if (autoMode.load() == mode) {
+				// The original asynchronous recalculation refreshes skill/perk data and
+				// ingredient protection. Its completion task will do the next craft.
+				QueueRecalculation(true);
+			}
+		}
+
+		bool HandleAutoKey(const RE::ButtonEvent& event)
+		{
+			// DirectInput scan codes F7/F8/F9/F10; only while the alchemy overlay is open.
+			const auto key = event.GetIDCode();
+			if (key < 0x41 || key > 0x44) {
+				return false;
+			}
+			if (!event.IsDown()) {
+				return true;
+			}
+			if (key == 0x43) {
+				StopAuto("Lilya: auto alchemy stopped");
+				return true;
+			}
+			if (ui::IsSearchInputFocused() || !nativeAlchemyOpen.load()) {
+				return false;
+			}
+			const auto requested = key == 0x44 ? AutoMode::Single : key == 0x41 ? AutoMode::Select : AutoMode::Batch;
+			AutoMode expected = AutoMode::Off;
+			if (autoMode.compare_exchange_strong(expected, requested)) {
+				autoCrafted.store(0);
+				lastAutoRecipeGeneration.store(engine::GetRecipeCacheGeneration());
+				RE::DebugNotification("Lilya: evaluating best recipe");
+				QueueRecalculation(true);
+			}
+			return true;
+		}
+
 		class InputHandler final : public RE::BSTEventSink<RE::InputEvent*> {
 		public:
 			RE::BSEventNotifyControl ProcessEvent(RE::InputEvent* const* a_event,
@@ -170,6 +419,10 @@ namespace alchemist::menu {
 
 					auto* buttonEvent = event->AsButtonEvent();
 					if (buttonEvent && buttonEvent->GetDevice() == RE::INPUT_DEVICE::kKeyboard) {
+						if (HandleAutoKey(*buttonEvent)) {
+							stopKeyboardPropagation = true;
+							continue;
+						}
 						ui::AddInputKey(buttonEvent->GetIDCode(), buttonEvent->IsPressed());
 						stopKeyboardPropagation = stopKeyboardPropagation || ui::IsSearchInputFocused();
 						continue;
@@ -221,6 +474,7 @@ namespace alchemist::menu {
 					return RE::BSEventNotifyControl::kContinue;
 				}
 				if (!a_event->opening) {
+					StopAuto();
 					nativeAlchemyOpen.store(false, std::memory_order_release);
 					ResetNativeCursor();
 					menuGeneration.fetch_add(1, std::memory_order_acq_rel);
@@ -381,6 +635,7 @@ namespace alchemist::menu {
 							confirmations::DrainPendingConfirmations(player);
 						}
 						RefreshAlchemyMenu();
+						AutoCraftStep();
 					});
 				}, force);
 			});
