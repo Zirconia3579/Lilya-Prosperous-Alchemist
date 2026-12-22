@@ -5,6 +5,7 @@
 #include "DeveloperTestHub.h"
 #include "IngredientTracker.h"
 #include "PotionConfirmation.h"
+#include "PluginPaths.h"
 #include "main.h"
 
 #include "RE/Skyrim.h"
@@ -22,6 +23,7 @@
 #include <map>
 #include <set>
 #include <limits>
+#include <fstream>
 #include "RE/F/FxDelegate.h"
 #include "RE/G/GFxValue.h"
 #include "RE/M/Misc.h"
@@ -148,14 +150,40 @@ namespace alchemist::menu {
 		std::atomic<AutoMode> autoMode{ AutoMode::Off };
 		std::atomic_uint64_t lastAutoRecipeGeneration{ (std::numeric_limits<std::uint64_t>::max)() };
 		std::atomic_int autoCrafted{ 0 };
+		std::atomic_bool autoPending{ false };
+		std::atomic_uint64_t autoRequestSerial{ 0 };
+		std::atomic<const char*> autoMessage{ "Ready" };
+		std::atomic_uint autoLastKey{ 0 };
+
+		// Static string literals only; safe to display from the render thread.
+		void SetAutoStatus(const char* message) noexcept
+		{
+			autoMessage.store(message);
+			try {
+				static std::mutex logMutex;
+				std::scoped_lock lock(logMutex);
+				const auto directory = paths::GetPluginDirectory();
+				if (!directory.empty()) {
+					std::ofstream log(directory / "LilyaUltimateAlchemy.log", std::ios::app);
+					log << message << " | crafted=" << autoCrafted.load()
+						<< " | lastKey=" << autoLastKey.load() << '\n';
+				}
+			} catch (...) {
+				// Diagnostics must never prevent normal alchemy.
+			}
+		}
 		constexpr int kAutoBatchLimit = 30; // conservative first in-game test
 		using NativeAlchemy = RE::CraftingSubMenus::CraftingSubMenus::AlchemyMenu;
 
 		void StopAuto(const char* reason = nullptr)
 		{
 			const auto previous = autoMode.exchange(AutoMode::Off);
-			if (previous != AutoMode::Off && reason) {
-// Notification disabled for compatibility.
+			const bool pending = autoPending.exchange(false);
+			autoRequestSerial.fetch_add(1);
+			if (reason) {
+				SetAutoStatus(reason);
+			} else if (previous != AutoMode::Off || pending) {
+				SetAutoStatus("Alchemy menu closed");
 			}
 		}
 
@@ -203,18 +231,21 @@ namespace alchemist::menu {
 				return true;
 			}
 			if (selected.size() > 3 || desired.size() < 2 || desired.size() > 3) {
+				SetAutoStatus("Invalid native selection size");
 				return false;
 			}
 			while (!selected.empty()) {
 				const auto form = selected.back();
 				selected.pop_back();
 				if (!ChooseNativeIngredient(form) || GetSelectedIngredientFormIDsInSelectionOrder() != selected) {
+					SetAutoStatus("Native deselection did not match");
 					return false;
 				}
 			}
 			for (const auto form : desired) {
 				selected.push_back(form);
 				if (!ChooseNativeIngredient(form) || GetSelectedIngredientFormIDsInSelectionOrder() != selected) {
+					SetAutoStatus("Native ingredient selection did not match");
 					return false;
 				}
 			}
@@ -268,6 +299,7 @@ namespace alchemist::menu {
 				return;
 			}
 			if (engine::GetCalculationProgress().isUpdating) {
+				SetAutoStatus("Waiting for recipe calculation");
 				return;
 			}
 			if (engine::IsRecipeListStale()) {
@@ -276,8 +308,11 @@ namespace alchemist::menu {
 			}
 			const auto generation = engine::GetRecipeCacheGeneration();
 			if (lastAutoRecipeGeneration.exchange(generation) == generation) {
+				// Another completion callback may be queued for this same recipe generation.
+				SetAutoStatus("Waiting for a new recipe list");
 				return;
 			}
+			SetAutoStatus("Checking current inventory and recipes");
 			// Re-evaluate the native inventory and the original mod's protection rules.
 			initAlchemist();
 			const auto before = CaptureAutoInventory();
@@ -298,7 +333,7 @@ namespace alchemist::menu {
 			const engine::RecipeResult* best = nullptr;
 			for (const auto& recipe : recipes) {
 				const auto& ids = recipe.ingredientFormIDs;
-				if (ids.size() < 2 || ids.size() > 3 || !std::isfinite(recipe.calculatedValue)) {
+				if (ids.size() < 2 || ids.size() > 3 || recipe.displayedValue < 0 || !std::isfinite(recipe.calculatedValue)) {
 					continue;
 				}
 				std::set<std::uint32_t> distinct(ids.begin(), ids.end());
@@ -315,9 +350,10 @@ namespace alchemist::menu {
 				StopAuto("Lilya: no craftable recipes");
 				return;
 			}
+			SetAutoStatus("Selecting highest value ingredients");
 			const auto desired = best->ingredientFormIDs;
 			if (!SelectNativeRecipe(desired)) {
-				StopAuto("Lilya: selection mismatch; no craft. Use All Ingredients.");
+				StopAuto(autoMessage.load()); // retain precise selection failure
 				return;
 			}
 			if (mode == AutoMode::Select) {
@@ -330,6 +366,7 @@ namespace alchemist::menu {
 				StopAuto("Lilya: craft cancelled");
 				return;
 			}
+			SetAutoStatus("Invoking native craft");
 			const RE::GFxValue response(0.0);
 			menu->fxDelegate->Callback(menu->uiMovie.get(), "CraftButtonPress", &response, 1);
 			const auto after = CaptureAutoInventory();
@@ -351,6 +388,7 @@ namespace alchemist::menu {
 			if (autoMode.load() == mode) {
 				// The original asynchronous recalculation refreshes skill/perk data and
 				// ingredient protection. Its completion task will do the next craft.
+				SetAutoStatus("Potion crafted; recalculating");
 				QueueRecalculation(true);
 			}
 		}
@@ -362,24 +400,20 @@ namespace alchemist::menu {
 			if (key < 0x41 || key > 0x44) {
 				return false;
 			}
+			autoLastKey.store(key);
 			if (!event.IsDown()) {
 				return true;
 			}
 			if (key == 0x43) {
-				StopAuto("Lilya: auto alchemy stopped");
+				RequestAutoAction(AutoAction::Stop);
 				return true;
 			}
-			if (ui::IsSearchInputFocused() || !nativeAlchemyOpen.load()) {
+			if (ui::IsSearchInputFocused()) {
+				SetAutoStatus("Shortcut ignored: search has focus");
 				return false;
 			}
-			const auto requested = key == 0x44 ? AutoMode::Single : key == 0x41 ? AutoMode::Select : AutoMode::Batch;
-			AutoMode expected = AutoMode::Off;
-			if (autoMode.compare_exchange_strong(expected, requested)) {
-				autoCrafted.store(0);
-				lastAutoRecipeGeneration.store(engine::GetRecipeCacheGeneration());
-	// Notification disabled for compatibility.
-				QueueRecalculation(true);
-			}
+			RequestAutoAction(key == 0x44 ? AutoAction::Single :
+				key == 0x41 ? AutoAction::Select : AutoAction::Batch);
 			return true;
 		}
 
@@ -597,6 +631,9 @@ namespace alchemist::menu {
 		void QueueRecalculation(bool a_force)
 		{
 			if (devhub::ShouldSuppressInventoryRecalculation()) {
+				if (autoMode.load() != AutoMode::Off) {
+					StopAuto("Recalculation blocked by developer mode");
+				}
 				return;
 			}
 			if (a_force) {
@@ -612,6 +649,9 @@ namespace alchemist::menu {
 			if (!taskInterface) {
 				recalculationQueued.store(false);
 				recalculationForceQueued.store(false);
+				if (autoMode.load() != AutoMode::Off) {
+					StopAuto("SKSE task interface unavailable");
+				}
 				return;
 			}
 			taskInterface->AddTask([generation]() {
@@ -640,6 +680,57 @@ namespace alchemist::menu {
 				}, force);
 			});
 		}
+	}
+
+	AutoStatus GetAutoStatus()
+	{
+		return { autoPending.load() || autoMode.load() != AutoMode::Off,
+			autoCrafted.load(), autoMessage.load(), autoLastKey.load() };
+	}
+
+	void RequestAutoAction(AutoAction action)
+	{
+		if (action == AutoAction::Stop) {
+			StopAuto("Lilya: auto alchemy stopped");
+			return;
+		}
+		if (!nativeAlchemyOpen.load() || !ui::IsVisible()) {
+			SetAutoStatus("Alchemy menu not open");
+			return;
+		}
+		if (autoMode.load() != AutoMode::Off || autoPending.exchange(true)) {
+			SetAutoStatus("Already running; stop before another request");
+			return;
+		}
+		const auto serial = autoRequestSerial.fetch_add(1) + 1;
+		const auto generation = menuGeneration.load();
+		auto* task = SKSE::GetTaskInterface();
+		if (!task) {
+			StopAuto("SKSE task interface unavailable");
+			return;
+		}
+		SetAutoStatus("Command received; queued on game thread");
+		task->AddTask([action, serial, generation]() {
+			if (serial != autoRequestSerial.load()) {
+				return;
+			}
+			if (generation != menuGeneration.load() || !nativeAlchemyOpen.load() || !ui::IsVisible()) {
+				StopAuto("Alchemy menu changed before request");
+				return;
+			}
+			const auto requested = action == AutoAction::Single ? AutoMode::Single :
+				action == AutoAction::Select ? AutoMode::Select : AutoMode::Batch;
+			autoCrafted.store(0);
+			lastAutoRecipeGeneration.store(engine::GetRecipeCacheGeneration());
+			autoMode.store(requested);
+			autoPending.store(false);
+			if (serial != autoRequestSerial.load()) {
+				StopAuto("Request cancelled");
+				return;
+			}
+			SetAutoStatus("Game thread started; recalculating recipes");
+			QueueRecalculation(true);
+		});
 	}
 
 	void Register()

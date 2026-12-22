@@ -1393,8 +1393,53 @@ namespace alchemist::ui {
 			return std::string(a_reason);
 		}
 
+		void DrawLilyaAutoPanel()
+		{
+			const auto locale = localization::GetLocale();
+			const bool chinese = locale.rfind("zh", 0) == 0;
+			const auto phrase = [chinese](const char* key, const char* en, const char* zh) {
+				return Text(key, chinese ? zh : en);
+			};
+			const auto title = phrase("lilya.auto.title", "Lilya Ultimate Auto Alchemy", "\xe8\x8e\x89\xe4\xba\x9e\xe5\x96\xb5\xe7\x9a\x84\xe7\xa9\xb6\xe6\xa5\xb5\xe8\x87\xaa\xe5\x8b\x95\xe7\x85\x89\xe9\x87\x91");
+			const auto select = phrase("lilya.auto.select", "Select best (F7)", "\xe6\x9c\x80\xe9\xab\x98\xe5\x83\xb9\xe5\x80\xbc\x20\x28\x46\x37\x29");
+			const auto single = phrase("lilya.auto.single", "Craft one (F10)", "\xe8\xa3\xbd\xe4\xbd\x9c\xe4\xb8\x80\xe7\x93\xb6\x20\x28\x46\x31\x30\x29");
+			const auto batch = phrase("lilya.auto.batch", "Auto x30 (F8)", "\xe8\x87\xaa\xe5\x8b\x95\xe7\x85\x89\xe9\x87\x91\x20\x28\x46\x38\x29");
+			const auto stop = phrase("lilya.auto.stop", "Stop (F9)", "\xe5\x81\x9c\xe6\xad\xa2\x20\x28\x46\x39\x29");
+			const auto count = phrase("lilya.auto.count", "Crafted (max 30)", "\xe5\xb7\xb2\xe8\xa3\xbd\xe4\xbd\x9c\xef\xbc\x88\xe6\x9c\x80\xe5\xa4\x9a\x33\x30\xef\xbc\x89");
+			const auto scope = phrase("lilya.auto.scope", "All eligible recipes; ignores search.", "\xe6\x90\x9c\xe5\xb0\x8b\xe4\xb8\x8d\xe5\xbd\xb1\xe9\x9f\xbf\xe8\x87\xaa\xe5\x8b\x95\xe7\x85\x89\xe9\x87\x91\xe7\xaf\x84\xe5\x9c\x8d\xe3\x80\x82");
+			const auto status = phrase("lilya.auto.status", "Status", "\xe7\x8b\x80\xe6\x85\x8b");
+			const auto key = phrase("lilya.auto.key", "Last scan code", "\xe6\x9c\x80\xe5\xbe\x8c\xe6\x8c\x89\xe9\x8d\xb5\xe7\xa2\xbc");
+			const auto state = menu::GetAutoStatus();
+			ImGui::Separator();
+			ImGui::TextUnformatted(title.c_str());
+			ImGui::PushID("LilyaAutoAlchemy");
+			const float width = (std::max)(1.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
+			ImGui::BeginDisabled(state.active);
+			if (ImGui::Button(select.c_str(), ImVec2(width, 0.0f))) {
+				menu::RequestAutoAction(menu::AutoAction::Select);
+			}
+			ImGui::SameLine();
+			if (ImGui::Button(single.c_str(), ImVec2(width, 0.0f))) {
+				menu::RequestAutoAction(menu::AutoAction::Single);
+			}
+			if (ImGui::Button(batch.c_str(), ImVec2(width, 0.0f))) {
+				menu::RequestAutoAction(menu::AutoAction::Batch);
+			}
+			ImGui::EndDisabled();
+			ImGui::SameLine();
+			if (ImGui::Button(stop.c_str(), ImVec2(width, 0.0f))) {
+				menu::RequestAutoAction(menu::AutoAction::Stop);
+			}
+			ImGui::Text("%s: %d | %s: 0x%02X", count.c_str(), state.crafted, key.c_str(), state.lastKey);
+			ImGui::TextWrapped("%s: %s", status.c_str(), state.message);
+			ImGui::TextWrapped("%s", scope.c_str());
+			ImGui::PopID();
+			ImGui::Separator();
+		}
+
 		void DrawRecipes()
 		{
+			DrawLilyaAutoPanel();
 			const bool developerEnabled = kDeveloper.GetValue() == 1;
 			const auto& style = ImGui::GetStyle();
 			const auto trackText = Text("ui.track", "Track");
